@@ -21,9 +21,11 @@ doctest = false
 bench = false
 
 # the program's features (../Cargo.toml), all on as in a default build,
-# and `encrypt` (off by default there) for the handshake and records targets
+# and `encrypt` (off by default there) for the handshake and records
+# targets. Cargo cannot inherit them: tests/fuzz_features.rs fails when
+# the two lists drift
 [features]
-default = ["agents", "jobs", "tui", "net", "storage", "alerts", "encrypt"]
+default = ["agents", "jobs", "tui", "net", "storage", "alerts", "collector", "encrypt"]
 agents = []
 jobs = []
 tui = []
@@ -31,6 +33,7 @@ net = ["bedside-client/remote"]
 encrypt = ["net", "bedside-client/encrypt"]
 storage = []
 alerts = []
+collector = ["storage"]
 
 [dependencies]
 libfuzzer-sys = "0.4"

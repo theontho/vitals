@@ -52,8 +52,8 @@ fn row_line(o: &mut String, key: &str, r: &Row) {
 }
 
 pub fn run(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&str>, live: bool, as_json: bool, privacy: u8) -> io::Result<()> {
-    let mut src = Source::open(cfg, host)?;
     let since_t = parse_since(since, "7d")?;
+    let mut src = Source::open(cfg, host)?;
     let flags = if privacy >= 1 { crate::proto::AGENTS_NO_DETAILS } else { 0 };
     let mut text = src.agents_json(if live { 0 } else { since_t }, flags)?;
     if live && text.contains("\"cpu\":null") && text.contains("\"pid\":") {

@@ -32,6 +32,8 @@ on:
       - "src/agents/**"
       - "src/alerts/**"
       - "fuzz/**"
+      # the program's features, which fuzz/Cargo.toml repeats
+      - "Cargo.toml"
       - ".github/workflows/fuzz.yml"
 
 permissions:

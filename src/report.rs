@@ -308,11 +308,25 @@ pub fn pick_step(interval: u32, span: i64, cap: i64) -> u32 {
 }
 
 pub(crate) fn parse_since(arg: Option<&str>, default: &str) -> io::Result<i64> {
-    let txt = arg.unwrap_or(default);
-    if let Some(t) = sys::parse_time(txt, sys::now()) {
-        return Ok(t);
+    since_at(arg.unwrap_or(default), sys::now()).map_err(bad_args)
+}
+
+/// The start `--since TXT` names at `now`: a time in the past. A time at or
+/// after `now` leaves nothing to report (and `summary` used to print its
+/// coverage as NaN), so it is refused like a malformed one.
+fn since_at(txt: &str, now: i64) -> Result<i64, String> {
+    match sys::parse_time(txt, now) {
+        Some(t) if t < now => Ok(t),
+        Some(_) => Err(format!("--since '{txt}' is not in the past: nothing to report")),
+        None => Err(format!("bad --since '{txt}' (use 7d, 12h, 30m or YYYY-MM-DD[ HH:MM])")),
     }
-    Err(bad_args(format!("bad --since '{txt}' (use 7d, 12h, 30m or YYYY-MM-DD[ HH:MM])")))
+}
+
+/// % of the samples expected in `nb` buckets of `step` s at one per
+/// `interval` s that `samples` are; 0 for no buckets (never NaN or inf).
+fn coverage_pct(samples: f64, step: u32, interval: u32, nb: u64) -> f64 {
+    let expected = step as f64 / interval.max(1) as f64 * nb as f64;
+    if expected > 0.0 { 100.0 * samples / expected } else { 0.0 }
 }
 
 fn json_num(out: &mut String, v: Option<f64>) {
@@ -848,9 +862,9 @@ struct Summary {
 }
 
 pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: bool) -> io::Result<()> {
+    let start_raw = parse_since(since, "7d")?;
     let mut src = Source::open(cfg, host)?;
     let now = sys::now();
-    let start_raw = parse_since(since, "7d")?;
     let s = compute_summary(&mut src, &cfg.thresholds, start_raw, now)?;
     write_out(&if as_json { summary_json(&s, &cfg.thresholds) } else { summary_text(&s) })
 }
@@ -929,12 +943,7 @@ fn compute_summary(src: &mut Source, thresholds: &[Threshold], start_raw: i64, n
 
     let (stats, coverage, hours, es) = if sliced {
         let stats: Vec<Stats> = std::mem::take(&mut acc.accs).into_iter().filter_map(SeriesAccum::finish).collect();
-        let coverage = if acc.cpu_idx.is_some() {
-            let per_bucket = step as f64 / interval.max(1) as f64;
-            100.0 * acc.cpu_n / (per_bucket * acc.nb_total as f64)
-        } else {
-            0.0
-        };
+        let coverage = if acc.cpu_idx.is_some() { coverage_pct(acc.cpu_n, step, interval, acc.nb_total) } else { 0.0 };
         let mut hours = Vec::new();
         if step > 0 && step <= 3600 {
             for (k, idx) in acc.hourly_idxs.iter().enumerate() {
@@ -963,8 +972,7 @@ fn compute_summary(src: &mut Source, thresholds: &[Threshold], start_raw: i64, n
                 if is_wanted {
                     if s.name == "cpu" {
                         let n = s.b.iter().filter(|b| b.n > 0).fold(0.0, |acc, b| acc + b.n as f64);
-                        let per_bucket = step as f64 / interval.max(1) as f64;
-                        coverage = 100.0 * n / (per_bucket * nb_fb as f64);
+                        coverage = coverage_pct(n, step, interval, nb_fb as u64);
                     }
                     if let Some(st) = compute_stats(&s, thresholds) {
                         stats.push(st);
@@ -1225,8 +1233,8 @@ fn dur(s: f64) -> String {
 }
 
 pub fn jobs(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&str>, as_json: bool) -> io::Result<()> {
-    let mut src = Source::open(cfg, host)?;
     let since = parse_since(since, "7d")?;
+    let mut src = Source::open(cfg, host)?;
     let text = src.jobs_json(since)?;
     if as_json && by.is_none() {
         return write_out(&format!("{text}\n"));
@@ -1525,7 +1533,6 @@ pub fn export_csv(
     metrics: Option<&str>,
     with_wall: bool,
 ) -> io::Result<()> {
-    let mut src = Source::open(cfg, host)?;
     let start_raw = parse_since(since, "1d")?;
     let end = match until {
         Some(u) => sys::parse_time(u, sys::now()).ok_or_else(|| bad_args(format!("bad --until '{u}' (use 7d, 12h, 30m or YYYY-MM-DD[ HH:MM])")))?,
@@ -1539,6 +1546,7 @@ pub fn export_csv(
     if end <= start_raw {
         return Err(bad_args("--until must be later than --since".into()));
     }
+    let mut src = Source::open(cfg, host)?;
     let plan = export_plan(&src.names, src.step_floor(start_raw), start_raw, end, step_arg, metrics, with_wall)?;
     let params = src.params();
     let mut so = io::stdout().lock();
@@ -2154,6 +2162,72 @@ mod tests {
         assert!(src.query(&["cpu"], 0, 60, 1).is_err());
         assert!(src.agents_json(0, 0).unwrap().contains("\"offline\":true"));
         assert_eq!(src.jobs_json(0).unwrap(), "{\"live\":[],\"done\":[]}");
+    }
+
+    /// A `--since` at or after now names an empty range: refused, with a
+    /// message saying so, rather than reported (summary printed "coverage
+    /// NaN%").
+    #[test]
+    fn since_must_be_in_the_past() {
+        let now = 1_800_000_000;
+        assert_eq!(since_at("1h", now), Ok(now - 3600));
+        assert_eq!(since_at("1700000000", now), Ok(1_700_000_000));
+        for txt in ["0m", "1900000000", "2099-01-01"] {
+            let e = since_at(txt, now).unwrap_err();
+            assert!(e.contains("not in the past"), "{txt}: {e}");
+        }
+        assert!(since_at("soon", now).unwrap_err().starts_with("bad --since"));
+    }
+
+    #[test]
+    fn coverage_of_no_buckets_is_zero_not_nan() {
+        assert_eq!(coverage_pct(0.0, 60, 1, 0), 0.0);
+        assert_eq!(coverage_pct(5.0, 0, 1, 10), 0.0);
+        assert_eq!(coverage_pct(30.0, 60, 0, 1), 50.0);
+        assert_eq!(coverage_pct(30.0, 60, 2, 1), 100.0);
+    }
+
+    /// Every report that takes `--since` refuses one in the future, before
+    /// it reads anything.
+    #[test]
+    fn reports_refuse_a_future_since() {
+        let data = crate::store::TmpDir::new("report-future");
+        let cfg = local_cfg(&data.0);
+        for since in ["2099-01-01", "0s"] {
+            let s = Some(since);
+            for e in [
+                summary(&cfg, None, s, false).unwrap_err(),
+                summary(&cfg, None, s, true).unwrap_err(),
+                export_csv(&cfg, None, s, None, None, None, false).unwrap_err(),
+                export_csv(&cfg, None, s, Some("2099-02-01"), None, None, false).unwrap_err(),
+                jobs(&cfg, None, s, None, false).unwrap_err(),
+            ] {
+                assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{since}: {e}");
+                assert!(e.to_string().contains("not in the past"), "{since}: {e}");
+            }
+            #[cfg(feature = "agents")]
+            {
+                let e = crate::agents::report::run(&cfg, None, s, None, false, false, 0).unwrap_err();
+                assert!(e.to_string().contains("not in the past"), "{since}: {e}");
+            }
+        }
+    }
+
+    /// A range that ends before it starts (a caller past the CLI's check)
+    /// has no buckets: its coverage is 0, not NaN.
+    #[cfg(feature = "storage")]
+    #[test]
+    fn summary_of_an_empty_range_has_finite_coverage() {
+        let (data, hour) = hour_of_data();
+        let cfg = local_cfg(&data.0);
+        let mut src = Source::open(&cfg, None).unwrap();
+        for (start, end) in [(hour + 7200, hour + 3600), (hour + 60, hour + 60)] {
+            let s = compute_summary(&mut src, &[], start, end).unwrap();
+            assert!(s.coverage.is_finite(), "{start}..{end}: {}", s.coverage);
+            let text = summary_text(&s);
+            assert!(!text.contains("NaN") && !text.contains("inf"), "{text}");
+            assert!(!summary_json(&s, &[]).contains("NaN"));
+        }
     }
 
     #[cfg(feature = "storage")]
