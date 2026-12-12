@@ -406,6 +406,10 @@ fn a_first_switch_holds_frames_and_keeps_the_box_layout() {
     assert!(before.has_gpu && before.procs && before.sensors);
     st.host_i = 1;
     assert!(st.switch_state().is_none(), "nothing cached");
+    // armed for SETTLE_NS from now; pinned open so that a slow run (a busy
+    // machine) does not see it run out mid-test (the timeout: see the end)
+    assert!(st.settle_until_ns > 0, "held back after a switch");
+    st.settle_until_ns = u64::MAX;
     st.connecting = true;
     assert!(st.settling(), "no data yet: held back");
     // the placeholder: same boxes as before the switch
@@ -780,8 +784,12 @@ fn host_switch_a_b_a_never_shows_a_under_b() {
     // A's distinctive state: a job and the host name in info
     st.jobs.on_jobs(br#"{"live":[{"label":"train-on-A","lease":"L1"}],"done":[]}"#);
     st.conn = Some(dummy_conn()); // connected, frames pending
+    // the age is in wall-clock seconds: on a busy machine a second may
+    // tick between saving A's snapshot and drawing it
+    let cached_ago = |s: &Screen, t0: i64| (0..=sys::now() - t0).any(|a| screen_has(s, &format!("cached {a}s ago")));
     for jobs in [false, true] {
         st.show_jobs = jobs;
+        let t0 = sys::now();
         // A -> B: B's data is delayed (no frames delivered)
         st.host_i = 1;
         assert!(st.switch_state().is_none());
@@ -798,7 +806,7 @@ fn host_switch_a_b_a_never_shows_a_under_b() {
         s.clear();
         st.draw(&mut s);
         assert!(screen_has(&s, "gpu-box"));
-        assert!(screen_has(&s, "cached 0s ago"), "jobs={jobs}");
+        assert!(cached_ago(&s, t0), "jobs={jobs}");
         if jobs {
             assert!(screen_has(&s, "train-on-A"));
         }

@@ -249,6 +249,8 @@ pub type DayKey = (String, Kind, String, String);
 #[derive(Default)]
 struct DirEnt {
     mtime_ns: i128,
+    /// which directory: one removed and made again is another
+    ino: u64,
     dirs: Vec<String>,
     files: Vec<String>,
     seen: bool,
@@ -560,25 +562,40 @@ impl Tracker {
             return (Some(ent), false);
         }
         self.fs_ops += 1;
+        // watched before it is looked at: nothing created meanwhile is
+        // missed, and a directory made again after this has its old
+        // watch's removal events to say so. Asked each time it is listed
+        // again (an event named it): a directory removed and created
+        // again lost its inotify watch.
+        let watched = self.watch.as_mut().is_some_and(|w| w.dir(p));
         let Ok(m) = std::fs::metadata(p) else { return (None, false) };
         if !m.is_dir() {
             return (None, false);
         }
-        // watched before it is read: nothing created meanwhile is missed.
-        // Asked each time it is listed again (an event named it): a
-        // directory removed and created again lost its inotify watch.
         let was = self.dirs.get(p).is_some_and(|d| d.watched);
-        let watched = self.watch.as_mut().is_some_and(|w| w.dir(p));
         self.watch_changed |= watched != was;
         let mt = mtime_ns(&m);
-        let stale = self.dirs.get(p).is_none_or(|d| d.mtime_ns != mt);
+        let ino = {
+            use crate::sys::MetadataExt;
+            m.ino()
+        };
+        // made again: listed again even when its time is the same (coarse
+        // timestamps), and its logs are other files (written before its
+        // watch was set up): stat'ed
+        let replaced = self.dirs.get(p).is_some_and(|d| d.ino != ino);
+        if replaced {
+            for f in self.files.iter_mut().filter(|f| f.path.parent() == Some(p)) {
+                f.poke = true;
+            }
+        }
+        let stale = replaced || self.dirs.get(p).is_none_or(|d| d.mtime_ns != mt);
         if let Some(d) = self.dirs.get_mut(p) {
             d.watched = watched;
             d.invalid = false;
         }
         if stale {
             self.fs_ops += 1;
-            let mut e = DirEnt { mtime_ns: mt, watched, ..DirEnt::default() };
+            let mut e = DirEnt { mtime_ns: mt, ino, watched, ..DirEnt::default() };
             if let Ok(rd) = std::fs::read_dir(p) {
                 for x in rd.flatten() {
                     let Ok(name) = x.file_name().into_string() else { continue };

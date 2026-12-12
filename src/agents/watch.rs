@@ -170,13 +170,16 @@ mod imp {
         pub fn forget_file(&mut self, _p: &Path) {}
 
         pub fn dir(&mut self, dir: &Path) -> bool {
-            if self.by_path.contains_key(dir) {
-                return true;
-            }
-            if self.full || !local_fs(dir) {
+            let had = self.by_path.get(dir).copied();
+            if had.is_none() && (self.full || !local_fs(dir)) {
                 return false;
             }
             let Ok(c) = CString::new(dir.as_os_str().as_bytes()) else { return false };
+            // Asked again even when the path has a watch: the directory may
+            // have been removed and made again, and the old one's
+            // IN_DELETE_SELF and IN_IGNORED can come after the new one is
+            // listed (the kernel sends them when it lets go of the old
+            // inode). The same inode gives back its watch (same mask).
             // SAFETY: fd is an inotify descriptor; c is NUL-terminated.
             let wd = unsafe { libc::inotify_add_watch(self.fd, c.as_ptr(), MASK) };
             if wd < 0 {
@@ -184,6 +187,13 @@ mod imp {
                     self.full = true;
                 }
                 return false;
+            }
+            if had == Some(wd) {
+                return true;
+            }
+            if had.is_some() {
+                // the old directory's watch: its late events name no path
+                self.forget(dir);
             }
             if self.by_wd.get(&wd).is_some_and(|p| p != dir) {
                 // the same directory under another path (a symlink): one
@@ -686,6 +696,33 @@ mod tests {
         std::fs::remove_file(&new).unwrap();
         wait_for(&mut w, |e| e.contains(&Ev::Dir(dir.clone())));
         w.forget(&sub);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A directory removed and made again is watched anew when it is
+    /// asked for again, before the old one's removal events are read
+    /// (inotify may send them late, once the kernel lets go of the old
+    /// directory): writes in the new one are reported.
+    #[test]
+    fn a_directory_made_again_is_watched_again() {
+        let base = std::env::temp_dir().join(format!("bedside-watch-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("proj");
+        crate::sys::mkdirp(&dir).unwrap();
+        let mut w = Watch::new().expect("change notification");
+        let mut evs = Vec::new();
+        w.set_roots(std::slice::from_ref(&base), &mut evs);
+        assert!(w.dir(&base) && w.dir(&dir));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        w.drain(&mut evs);
+        std::fs::remove_dir_all(&dir).unwrap();
+        crate::sys::mkdirp(&dir).unwrap();
+        // asked again with nothing drained: the old watch is still on record
+        assert!(w.dir(&dir));
+        let log = dir.join("s.jsonl");
+        std::fs::write(&log, "{}\n").unwrap();
+        wait_for(&mut w, |e| e.contains(&Ev::File(log.clone())));
+        w.forget(&dir);
         let _ = std::fs::remove_dir_all(&base);
     }
 }
